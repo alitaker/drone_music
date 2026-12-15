@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""
+v4 — "Meditation Pad": melodia di note base + accompagnamento acuto.
+
+Caratteristiche misurate nel riferimento Envato:
+  - la nota base cambia ogni 5.75 s ciclando C2 -> G1 -> A1 -> F1
+  - l'"accompagnamento acuto" sono le armoniche superiori che si spostano
+    con la nota (16a, 20a, 24a, 32a) -> qui c'e' anche una voce acuta dedicata
+  - riverbero lunghissimo, coda che si allunga oltre il brano
+
+Scelte timbriche richieste:
+  - attacco lento (1.6 s) e rilascio lungo (3.5 s), note legate: niente "organo"
+  - vibrato lento con attacco ritardato, soffio d'aria filtrato: "flauto" ma non flauto
+  - riverbero 28 s + echo ping-pong: suono meno netto, piu' immerso
+"""
+
+import numpy as np
+import wave
+from scipy.signal import lfilter, butter, sosfilt
+
+SR = 44100
+DUR = 1200.0
+CHUNK = 2.0
+N_TOTAL = int(round(SR * DUR))
+MASTER = 0.255
+TABLE = 16384
+
+NOTE_LEN = 5.75                       # misurato nel riferimento
+PROG = [65.41, 49.00, 55.00, 43.65]   # C2, G1, A1, F1
+
+
+def smooth_env(t, points):
+    times = np.array([p[0] for p in points], dtype=np.float64)
+    vals = np.array([p[1] for p in points], dtype=np.float64)
+    idx = np.clip(np.searchsorted(times, t, side='right') - 1, 0, len(times) - 2)
+    t0, t1 = times[idx], times[idx + 1]
+    v0, v1 = vals[idx], vals[idx + 1]
+    u = np.clip((t - t0) / np.maximum(t1 - t0, 1e-9), 0.0, 1.0)
+    s = u * u * (3.0 - 2.0 * u)
+    return v0 + (v1 - v0) * s
+
+
+def build_table(n_harm, rolloff=1.5, tilt=0.0, formant=None):
+    """Somma di sinusoidi. formant = (centro_armonico, larghezza, guadagno)."""
+    ph = 2.0 * np.pi * np.arange(TABLE) / TABLE
+    tab = np.zeros(TABLE)
+    for n in range(1, n_harm + 1):
+        a = 1.0 / (n ** rolloff)
+        if tilt:
+            a *= np.exp(-tilt * n)
+        if formant:
+            c, w, g = formant
+            a *= (1.0 + g * np.exp(-((n - c) ** 2) / (2.0 * w * w)))
+        tab += a * np.sin(n * ph + 0.37 * n)
+    return tab / np.max(np.abs(tab))
+
+
+def build_table_custom(amps):
+    ph = 2.0 * np.pi * np.arange(TABLE) / TABLE
+    tab = np.zeros(TABLE)
+    for n, a in enumerate(amps, start=1):
+        tab += a * np.sin(n * ph + 0.37 * n)
+    return tab / np.max(np.abs(tab))
+
+
+# timbro principale: armoniche DISPARI dominanti -> cavo, legnoso, "flauto" e non organo
+# (misurato sul riferimento: 3a a -8.7 dB, 5a a -11 dB, 2a quasi assente)
+_MAIN_CORE = [
+    1.00, 0.010, 0.850, 0.600, 0.140, 0.130, 0.008, 0.110,
+    0.045, 0.010, 0.006, 0.050, 0.004, 0.003, 0.008, 0.004,
+    0.002, 0.002, 0.002, 0.010]
+# coda di armoniche alte: riempie 1,2-5 kHz con contenuto INTONATO (pad)
+# invece che con rumore a banda larga (che suonava come risacca)
+_MAIN_TAIL = [0.010 * (20.0 / n) ** 0.8 * (1.25 if n % 2 else 1.0)
+              for n in range(21, 45)]
+TAB_MAIN = build_table_custom(_MAIN_CORE + _MAIN_TAIL)
+# voce acuta: quasi sinusoidale con un velo di armonici
+TAB_HIGH = build_table(5, rolloff=2.6, tilt=0.10)
+# sub: sinusoidale
+TAB_SUB = build_table(1, rolloff=1.0)
+
+
+class Note:
+    """Una nota: wavetable, unisono, attacco lento, vibrato ritardato, soffio."""
+
+    def __init__(self, t0, freq, dur, gain, table, voices=3, detune=5.0,
+                 attack=1.6, release=3.5, vib_rate=4.6, vib_depth=0.0025,
+                 vib_delay=0.9, pan_spread=0.6, pan_center=0.0,
+                 breath=0.0, drift=1.2e-4, drift_period=300.0):
+        self.t0 = t0
+        self.freq = freq
+        self.dur = dur
+        self.gain = gain
+        self.table = table
+        self.voices = voices
+        self.detune = detune / 1200.0
+        self.attack = attack
+        self.release = release
+        self.vib_rate = vib_rate
+        self.vib_depth = vib_depth
+        self.vib_delay = vib_delay
+        self.pan_spread = pan_spread
+        self.pan_center = pan_center
+        self.breath = breath
+        self.drift = drift
+        self.drift_period = drift_period
+        self.phases = [0.0] * voices
+        self.offsets = [((k - (voices - 1) / 2.0) * self.detune) for k in range(voices)]
+        self.end = t0 + dur + release
+
+    def env(self, local):
+        """attacco lento, sustain, rilascio lungo (smoothstep, nessuno spigolo)."""
+        a, r = self.attack, self.release
+        e = np.zeros_like(local)
+        m = (local >= 0.0) & (local < a)
+        u = local[m] / a
+        e[m] = u * u * (3.0 - 2.0 * u)
+        e[(local >= a) & (local <= self.dur)] = 1.0
+        m2 = local > self.dur
+        u2 = np.clip((local[m2] - self.dur) / r, 0.0, 1.0)
+        e[m2] = 1.0 - (u2 * u2 * (3.0 - 2.0 * u2))
+        return e
+
+    def render(self, t):
+        local = t - self.t0
+        amp = self.env(local) * self.gain
+        # vibrato con attacco ritardato (tipico del fiato)
+        vg = np.clip((local - self.vib_delay) / 1.5, 0.0, 1.0)
+        vib = self.vib_depth * vg * np.sin(2 * np.pi * self.vib_rate * local)
+        L = np.zeros_like(t)
+        R = np.zeros_like(t)
+        for k in range(self.voices):
+            ratio = 2.0 ** self.offsets[k]
+            inst = self.freq * ratio * (1.0 + vib + self.drift *
+                                        np.sin(2 * np.pi * local / self.drift_period + k))
+            ph = self.phases[k] + np.cumsum(2.0 * np.pi * inst / SR)
+            self.phases[k] = float(ph[-1]) % (2.0 * np.pi)
+            pos = (ph / (2.0 * np.pi) * TABLE) % TABLE
+            i0 = pos.astype(np.int64)
+            frac = pos - i0
+            i1 = (i0 + 1) % TABLE
+            sig = (self.table[i0] * (1.0 - frac) + self.table[i1] * frac)
+            sig *= amp / np.sqrt(self.voices)
+            if self.voices > 1:
+                p = self.pan_center + self.pan_spread * ((k / (self.voices - 1)) * 2 - 1)
+            else:
+                p = self.pan_center
+            th = (np.clip(p, -1, 1) + 1.0) * (np.pi / 4.0)
+            L += sig * np.cos(th)
+            R += sig * np.sin(th)
+        return L, R
+
+
+# ----------------------------------------------------------------------
+# riverbero 28 s
+# ----------------------------------------------------------------------
+class Comb:
+    def __init__(self, d, rt60):
+        self.D = max(1, int(round(d * SR)))
+        self.g = 10.0 ** (-3.0 * d / rt60)
+        self.buf = np.zeros(self.D)
+        self.pos = 0
+
+    def process(self, x):
+        out = np.empty_like(x)
+        n = len(x)
+        i = 0
+        while i < n:
+            L = min(self.D, n - i)
+            idx = (self.pos + np.arange(L)) % self.D
+            y = x[i:i + L] + self.g * self.buf[idx]
+            self.buf[idx] = y
+            self.pos = (self.pos + L) % self.D
+            out[i:i + L] = y
+            i += L
+        return out
+
+
+class Allpass:
+    def __init__(self, d, g=0.5):
+        self.D = max(1, int(round(d * SR)))
+        self.g = g
+        self.xb = np.zeros(self.D)
+        self.yb = np.zeros(self.D)
+        self.pos = 0
+
+    def process(self, x):
+        out = np.empty_like(x)
+        n = len(x)
+        i = 0
+        while i < n:
+            L = min(self.D, n - i)
+            idx = (self.pos + np.arange(L)) % self.D
+            y = -self.g * x[i:i + L] + self.xb[idx] + self.g * self.yb[idx]
+            self.xb[idx] = x[i:i + L]
+            self.yb[idx] = y
+            self.pos = (self.pos + L) % self.D
+            out[i:i + L] = y
+            i += L
+        return out
+
+
+class Reverb:
+    def __init__(self, rt60=28.0, spread=0.0040):
+        dl = (0.0297, 0.0371, 0.0411, 0.0437, 0.0533, 0.0617, 0.0701, 0.0797)
+        dr = tuple(d + spread * (1 + 0.4 * k) for k, d in enumerate(dl))
+        self.cL = [Comb(d, rt60) for d in dl]
+        self.cR = [Comb(d, rt60) for d in dr]
+        ap = (0.0050, 0.0017, 0.0031, 0.0009)
+        self.aL = [Allpass(d, 0.5) for d in ap]
+        self.aR = [Allpass(d * 1.37, 0.5) for d in ap]
+        self.preL, self.preR = int(0.055 * SR), int(0.071 * SR)
+        self.bL, self.bR = np.zeros(self.preL), np.zeros(self.preR)
+
+    def _tail(self, x, combs, aps):
+        acc = np.zeros_like(x)
+        for c in combs:
+            acc += c.process(x)
+        acc /= len(combs)
+        for a in aps:
+            acc = a.process(acc)
+        return acc
+
+    @staticmethod
+    def _pre(x, buf, d):
+        n = len(x)
+        p = np.concatenate([buf, x])
+        return p[:n], p[n:n + d]
+
+    def process(self, L, R):
+        xl, self.bL = self._pre(L, self.bL, self.preL)
+        xr, self.bR = self._pre(R, self.bR, self.preR)
+        return (self._tail(0.7 * xl + 0.3 * xr, self.cL, self.aL),
+                self._tail(0.7 * xr + 0.3 * xl, self.cR, self.aR))
+
+
+class PingPong:
+    """Echo ping-pong con filtro nel loop: coda morbida, mai metallica."""
+
+    def __init__(self, delay_s=2.875, fb=0.42, damp=0.45):
+        self.D = int(round(delay_s * SR))
+        self.fb = fb
+        self.damp = damp
+        self.bL = np.zeros(self.D)
+        self.bR = np.zeros(self.D)
+        self.pos = 0
+        self.lpL = 0.0
+        self.lpR = 0.0
+
+    def process(self, L, R):
+        n = len(L)
+        outL = np.empty(n)
+        outR = np.empty(n)
+        i = 0
+        while i < n:
+            k = min(self.D, n - i)
+            idx = (self.pos + np.arange(k)) % self.D
+            dL = self.bL[idx]
+            dR = self.bR[idx]
+            outL[i:i + k] = dL
+            outR[i:i + k] = dR
+            # filtro passa-basso nel loop (una polo)
+            self.lpL = self.damp * self.lpL + (1 - self.damp) * dL
+            self.lpR = self.damp * self.lpR + (1 - self.damp) * dR
+            self.bL[idx] = R[i:i + k] + self.fb * self.lpL
+            self.bR[idx] = L[i:i + k] + self.fb * self.lpR
+            self.pos = (self.pos + k) % self.D
+            i += k
+        return outL, outR
+
+
+# ----------------------------------------------------------------------
+# costruzione delle note: progressione C2 -> G1 -> A1 -> F1 ogni 5.75 s
+# ----------------------------------------------------------------------
+notes = []
+sub_notes = []
+mid_notes = []
+high_notes = []
+n_notes = int(DUR / NOTE_LEN)
+for i in range(n_notes):
+    t0 = i * NOTE_LEN
+    f = PROG[i % 4]
+    # dinamica: crescendo lento, poi calo finale
+    dyn = smooth_env(np.array([t0]), [(0, 0.0), (240, 0.55), (480, 0.85),
+                                      (780, 1.0), (1020, 0.80), (1200, 0.35)])[0]
+    # ogni tanto una nota resta piu' a lungo (respiro)
+    dur = NOTE_LEN + 0.35
+    if i % 16 == 7:
+        dur = NOTE_LEN * 2.0
+    notes.append(Note(t0, f, dur, 0.52 * dyn, TAB_MAIN, voices=5, detune=9.0,
+                      attack=1.6, release=2.6, vib_rate=4.6, vib_depth=0.0026,
+                      vib_delay=0.9, pan_spread=0.45,
+                      breath=0.0, drift=1.2e-4, drift_period=310.0))
+    # strato intermedio a 4x (stessa classe di nota): e' questo che rende
+    # "pad" il suono al posto del rumore a banda larga
+    mid_notes.append(Note(t0 + 0.20, f * 4.0, dur * 1.15, 0.115 * dyn, TAB_MAIN,
+                          voices=3, detune=11.0, attack=3.2, release=4.2,
+                          vib_rate=3.9, vib_depth=0.0030, vib_delay=1.4,
+                          pan_spread=0.72, drift=1.8e-4, drift_period=265.0))
+    sub_notes.append(Note(t0, f, dur + 0.5, 0.10 * dyn, TAB_SUB, voices=1,
+                          detune=0.0, attack=2.4, release=4.0, vib_rate=0.0,
+                          vib_depth=0.0, pan_center=0.0, drift=0.8e-4,
+                          drift_period=420.0))
+    # ottava sotto: da' il "corpo" grave che nel riferimento sta nei 20-40 Hz
+    sub_notes.append(Note(t0, f * 0.5, dur + 1.0, 0.016 * dyn, TAB_SUB, voices=1,
+                          detune=0.0, attack=3.0, release=5.0, vib_rate=0.0,
+                          vib_depth=0.0, pan_center=0.0, drift=0.5e-4,
+                          drift_period=520.0))
+    # accompagnamento acuto: 3 ottave sopra, entra gradualmente dopo 2 minuti
+    hg = 0.075 * dyn * float(smooth_env(np.array([t0]),
+                                        [(0, 0.0), (118, 0.0), (150, 1.0)])[0])
+    high_notes.append(Note(t0 + 0.55, f * 16.0, dur * 0.85, hg, TAB_HIGH, voices=2,
+                           detune=7.0, attack=2.4, release=4.5, vib_rate=5.2,
+                           vib_depth=0.005, vib_delay=1.2, pan_spread=0.62,
+                           pan_center=0.0, drift=2.0e-4, drift_period=240.0))
+
+# ----------------------------------------------------------------------
+# soffio d'aria: rumore filtrato a basso livello, gated dall'inviluppo
+# ----------------------------------------------------------------------
+rng = np.random.default_rng(11)
+
+
+def biquad_bp(f0, Q, sr=SR):
+    w0 = 2 * np.pi * f0 / sr
+    alpha = np.sin(w0) / (2 * Q)
+    b = np.array([alpha, 0.0, -alpha])
+    a = np.array([1 + alpha, -2 * np.cos(w0), 1 - alpha])
+    return b / a[0], a / a[0]
+
+
+def biquad_lp(f0, Q, sr=SR):
+    w0 = 2 * np.pi * f0 / sr
+    alpha = np.sin(w0) / (2 * Q)
+    c = np.cos(w0)
+    b = np.array([(1 - c) / 2, 1 - c, (1 - c) / 2])
+    a = np.array([1 + alpha, -2 * c, 1 - alpha])
+    return b / a[0], a / a[0]
+
+
+def biquad_hp(f0, Q, sr=SR):
+    w0 = 2 * np.pi * f0 / sr
+    alpha = np.sin(w0) / (2 * Q)
+    c = np.cos(w0)
+    b = np.array([(1 + c) / 2, -(1 + c), (1 + c) / 2])
+    a = np.array([1 + alpha, -2 * c, 1 - alpha])
+    return b / a[0], a / a[0]
+
+
+# letto d'aria: rumore largo 100 Hz - 2 kHz (il "velo" che rende il suono
+# meno netto, tipo fiato). Il riferimento ha un rumore che cala di ~18 dB/ottava
+# sopra i 2 kHz: da qui il passa-basso Butterworth del 3o ordine.
+# soffio: rumore MOLTO basso e in banda calda (200-900 Hz). Prima era largo
+# 100 Hz-2 kHz a livello alto: suonava come risacca, non come pad.
+SOS_HP = butter(2, 200.0, btype="high", fs=SR, output="sos")
+SOS_LP = butter(3, 900.0, btype="low", fs=SR, output="sos")
+AIR_GAIN = 0.0085
+SOS_HP2 = butter(2, 70.0, btype="high", fs=SR, output="sos")
+SOS_LP2 = butter(2, 380.0, btype="low", fs=SR, output="sos")
+AIR2_GAIN = 0.016
+
+_air_state = [dict(hp=np.zeros((SOS_HP.shape[0], 2)), lp=np.zeros((SOS_LP.shape[0], 2)),
+                   hp2=np.zeros((SOS_HP2.shape[0], 2)), lp2=np.zeros((SOS_LP2.shape[0], 2)))
+              for _ in range(2)]
+
+
+def air_noise(n, ch):
+    """rumore filtrato, stereo decorrelato."""
+    st = _air_state[ch]
+    x = rng.standard_normal(n)
+    x, st["hp"] = sosfilt(SOS_HP, x, zi=st["hp"])
+    x, st["lp"] = sosfilt(SOS_LP, x, zi=st["lp"])
+    y = rng.standard_normal(n)
+    y, st["hp2"] = sosfilt(SOS_HP2, y, zi=st["hp2"])
+    y, st["lp2"] = sosfilt(SOS_LP2, y, zi=st["lp2"])
+    return x, y
+
+
+def biquad_peak(f0, gain_db, Q, sr=SR):
+    """RBJ peaking EQ."""
+    A = 10 ** (gain_db / 40.0)
+    w0 = 2 * np.pi * f0 / sr
+    alpha = np.sin(w0) / (2 * Q)
+    c = np.cos(w0)
+    b = np.array([1 + alpha * A, -2 * c, 1 - alpha * A])
+    a = np.array([1 + alpha / A, -2 * c, 1 - alpha / A])
+    return b / a[0], a / a[0]
+
+
+# correzione timbrica fine: il riferimento ha piu' corpo nei medio-bassi
+EQ1 = biquad_peak(200.0, 5.5, 0.9)
+EQ2 = biquad_peak(480.0, 2.5, 1.0)
+EQ3 = biquad_peak(3000.0, 4.0, 0.7)
+EQ4 = biquad_peak(9000.0, -9.0, 0.8)
+EQ5 = biquad_peak(14000.0, -9.0, 0.7)
+_eq_state = [dict(e1=np.zeros(2), e2=np.zeros(2), e3=np.zeros(2), e4=np.zeros(2),
+                  e5=np.zeros(2)) for _ in range(2)]
+
+
+def master_eq(x, ch):
+    st = _eq_state[ch]
+    for key, flt in (("e1", EQ1), ("e2", EQ2), ("e3", EQ3), ("e4", EQ4), ("e5", EQ5)):
+        x, st[key] = lfilter(flt[0], flt[1], x, zi=st[key])
+    return x
+
+
+# inviluppo del soffio: segue le note (una voce per canale)
+def breath_env(t):
+    """Finestra che parte da 0 e torna a 0: nessun salto al confine di nota.
+
+    La versione precedente scendeva a 0.25 e poi saltava a 0: un gradino
+    di ampiezza sul rumore, udibile come click 208 volte nel brano.
+    """
+    frac = (t / NOTE_LEN) % 1.0
+    up = np.clip(frac / 0.22, 0.0, 1.0)
+    up = up * up * (3.0 - 2.0 * up)
+    down = np.clip((1.0 - frac) / 0.38, 0.0, 1.0)
+    down = down * down * (3.0 - 2.0 * down)
+    return up * down
+
+# ----------------------------------------------------------------------
+# rendering
+# ----------------------------------------------------------------------
+out_path = "ambient_drone_20min_v4.wav"
+wav = wave.open(out_path, "wb")
+wav.setnchannels(2)
+wav.setsampwidth(2)
+wav.setframerate(SR)
+
+rev = Reverb(rt60=28.0, spread=0.0055)
+echo = PingPong(delay_s=NOTE_LEN / 2.0, fb=0.44, damp=0.42)
+peak = 0.0
+n_chunk = int(round(CHUNK * SR))
+pos = 0
+chunk_i = 0
+n_chunks = int(np.ceil(N_TOTAL / n_chunk))
+
+while pos < N_TOTAL:
+    n = min(n_chunk, N_TOTAL - pos)
+    t = (pos + np.arange(n)) / SR
+
+    L = np.zeros(n)
+    R = np.zeros(n)
+    for grp in (notes, sub_notes, mid_notes, high_notes):
+        for nt in grp:
+            if nt.t0 < t[-1] + 0.1 and nt.end > t[0] - 0.1:
+                l, r = nt.render(t)
+                L += l
+                R += r
+
+    # letto d'aria (rumore filtrato: rende il suono meno netto, "di fiato")
+    air_lvl = AIR_GAIN * breath_env(t) * smooth_env(
+        t, [(0, 0.55), (300, 0.80), (600, 1.00), (900, 1.05), (1080, 0.90), (1200, 0.60)])
+    air2_lvl = AIR2_GAIN * breath_env(t) * smooth_env(
+        t, [(0, 0.60), (300, 0.85), (600, 1.00), (900, 1.00), (1080, 0.85), (1200, 0.55)])
+    xa, ya = air_noise(n, 0)
+    xb, yb = air_noise(n, 1)
+    L += xa * air_lvl + ya * air2_lvl
+    R += xb * air_lvl + yb * air2_lvl
+
+    # echo ping-pong (prima del riverbero)
+    el, er = echo.process(L, R)
+    L = L + 0.62 * el
+    R = R + 0.62 * er
+
+    # riverbero: wet alto e crescente
+    wet = smooth_env(t, [(0, 0.40), (300, 0.46), (600, 0.52),
+                         (900, 0.56), (1080, 0.50), (1200, 0.44)])
+    wl, wr = rev.process(L, R)
+    L = L + wet * wl
+    R = R + wet * wr
+
+    fade = np.ones(n)
+    fi = t < 8.0
+    fade[fi] = 0.5 - 0.5 * np.cos(np.pi * t[fi] / 8.0)
+    fo = t > (DUR - 14.0)
+    fade[fo] = 0.5 + 0.5 * np.cos(np.pi * (t[fo] - (DUR - 14.0)) / 14.0)
+    L = master_eq(L, 0) * fade * MASTER
+    R = master_eq(R, 1) * fade * MASTER
+
+    peak = max(peak, float(np.max(np.abs(L))), float(np.max(np.abs(R))))
+
+    stereo = np.empty(2 * n, dtype=np.int16)
+    stereo[0::2] = np.clip(np.round(L * 32767.0), -32768, 32767).astype(np.int16)
+    stereo[1::2] = np.clip(np.round(R * 32767.0), -32768, 32767).astype(np.int16)
+    wav.writeframes(stereo.tobytes())
+
+    pos += n
+    chunk_i += 1
+    if chunk_i % 60 == 0 or chunk_i == n_chunks:
+        print(f"  {pos / SR:7.1f}s / {DUR:.0f}s  peak={peak:.3f}", flush=True)
+
+wav.close()
+print(f"OK -> {out_path}  durata={N_TOTAL / SR:.3f}s  peak={peak:.4f}")
