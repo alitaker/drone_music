@@ -1,0 +1,33 @@
+# Audio e dati audio: non versionati (file grandi, rigenerabili)
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.aiff
+
+# Bytecode e cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Ambienti
+.venv/
+venv/
+env/
+
+# Sistema
+.DS_Store
+Thumbs.db
+
+# Log temporanei delle misure
+log_*.txt
+lg_*.txt
+lgc_*.txt
+
+# Cartelle di lavoro dell'ambiente di sviluppo
+outputs/
+summarized_conversations/
+.browser_data/
+.psiphon_data/
+.agent_hooks/
